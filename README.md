@@ -1,185 +1,290 @@
-# Moaan (Moan) inkPalm Plus
-The Moaan inkPalm Plus (墨案迷你阅 Plus) is a  phone sized Android 11 eInk tablet. Hardware wise it is quite similar to the [PineNote](https://wiki.pine64.org/wiki/PineNote) but has a smaller screen, less ram and less ROM. The fact that this is the same platform as the PineNote is excellent, as they're already done most of the work and we have an extensive base to work from. 
+# 墨案迷你阅 Plus (Moaan inkPalm Plus) Windows 完整 Root 与调优教程
 
-## Device Specs
-- Rockchip RK3566 (4x ARM Cortex-A55 1.8GHz)
-- 2 GB of RAM
-- 64 GB of flash
-- Wifi, Bluetooth
-- 5.84-inch eInk display (1440 x 720)
-- Customized Android 11
+> **适用机型**：墨案迷你阅 Plus（`inkPalmPlus`，Rockchip RK3566，Android 11，A/B 双槽位）  
+> **实测环境**：Windows 10 / 11（全程 Windows 原生操作，无需 Linux，无需 WSL2）  
+> **致谢与参考**：本仓库 Fork 自 [panicopticon/MoaanInkPalmPlusRoot](https://github.com/panicopticon/MoaanInkPalmPlusRoot)，同时参考了 [lianyanjiajia/MoaanInkMix7Root](https://github.com/lianyanjiajia/MoaanInkMix7Root) 的动态特征码修补与 Fastboot 刷入思路。
 
-# Root Technique
-I was unable to locate a root technique for this device, however my ability to search in Chinese is limited to what Google Translate is able to assist with so its probable I missed something. After some playing around I was able to more or less directly adapt the [PineNote u-Boot Fix/Root](https://github.com/DorianRudolph/pinenotes/blob/main/README.md#fix-uboot) approach.
+---
 
-## Overview
-As detailed in the PineNote documentation, as well as a variety of other places, the RockChip loader used by these devices either has a bug or an intentional limit that prevents RockChip's loader from reading data past the first 32MB (`0x2000000`) of flash. Bytes past this limit are replaced by `0xCC`. This is a problem as the `boot_a` and `boot_b` partitions both sit beyond that boundary. Once we have a copy of those partitions rooting using [Magisk](https://github.com/topjohnwu/Magisk) is straight forward. When unable to extract the boot partition using `fastboot` or other manufacturer tools, the fallback is to extract the image from a full update file (differential updates may not work), unfortunately as at the time of writing no updates were available or able to be located.
+## ⚠️ 刷机前必读（保命铁律）
 
-It is possible that this could be accomplished using `fastboot` rather than one of the bootloader tools; applying an already existing root this way is likely possible, however reading out the `uboot` and `boot` images this way is doesn't appear to be feasible. Additionaly, `fastbootd` reports `secure boot - yes` this appears to be a lie as changing paritions that should result in a secure boot failure or dm-verity failure ... well, dont, if they did this approach wouldn't work.
+1. **严禁直接刷网上别人打包的 `uboot` / `boot` 镜像**：不同批次固件可能存在差异，必须**从本机原厂提取、动态修补、再刷回本机**。
+2. **全程只动当前活跃槽位，严禁碰备用槽位**：假设当前活跃槽位是 `_a`，则只刷 `uboot_a` 和 `boot_a`，完全保留原厂 `uboot_b` 与 `boot_b` 作为救砖退路（如果活跃槽位是 `_b` 则反之）。
+3. **Magisk 版本强烈建议使用 `v27.0`**：在墨案 Android 11（Kernel 4.19）上，v27.0 兼容性与 Root 弹窗授权最稳定；不建议盲目追新。
+4. **Windows 下不建议用 WSL2 + `usbipd` 穿透 Rockusb**：`usbipd` 切换 USB 时会触发总线重置，极易导致 RK3566 从 Loader 掉入 Maskrom；直接使用 **Windows 原生 `rkdeveloptool.exe` + WinUSB 驱动** 是最稳妥、最快的路径。
+5. **RKDevTool GUI 的限制说明**：瑞芯微开发工具（RKDevTool v2.96）前端屏蔽了 32MB 以上地址的导出（报 `device did not support to read`），因此导出 `boot` 分区必须使用开源命令行 `rkdeveloptool.exe`。
 
-## Requirements
-This was done on a modern Linux, if that's not what you're using, good luck.
-- [rkdeveloptool](https://gitlab.com/pine64-org/quartz-bsp/rkdeveloptool) to read and write the partitions from `loader` mode
--- Other RockChip loader utilities may work, but  are untested
-- [adb (Android Debug Bridge)](https://developer.android.com/tools/adb), binary copies can be downloaded [here](https://developer.android.com/tools/releases/platform-tools)
-- Device in `loader` mode
+---
 
-### Entering loader Mode
-`loader` mode can be accessed by doing one of the following 
-- From Android `adb reboot loader`
-- From Android `adb reboot fastboot` select `bootloader` from interactive menu
-- Button mashing. Power device off. Disconnect USB. Hold volume down. Press power button. Device should appear in `rkloader` mode. Note that disconnecting in this mode will swap it to `maskrom` mode. This is a extremely fidly? It only seems to work after first configuration is done?
- 
-### Exiting loader Mode
-- `rkdeveloptool reboot`
-- Hold the power button for ~20 seconds, the backlight should turn off, release the power button, hold the power button until the screen refreshes, the device should now boot normally
+## 一、核心原理简述
 
-## Partitions
+墨案 RK3566 原厂 U-Boot 在 Rockusb Loader 模式下存在 **32MB（`0x10000` 扇区）读取限制**：
+- 任何超过前 32MB 的闪存读取请求都会被填充为无意义的 `0xCC` 字节；
+- 而真正的内核分区 `boot_a` 位于 40MB 处（LBA `0x00014000`），直接读取无法拿到有效内核。
+
+**整体流程**：
+```text
+备份本机原厂 uboot_a (位于 8MB 处，不受 32MB 限制)
+  └─> 解包 uboot.bin -> 将 32MB 校验跳转 b.ls (49 01 00 54) 改为无条件跳转 b (0A 00 00 14)
+        └─> 重算 FIT DTB 内嵌 SHA256 并重新封装 -> 仅刷回 uboot_a -> 重启生效
+              └─> 再次进 Loader 读出真实 boot_a (96MB, ANDROID! 魔数)
+                    └─> 用 Magisk v27.0 修补 -> fastboot 仅刷入 boot_a -> 重启完成 Root
 ```
-    LBA start (sectors)  LBA end (sectors)  Size (bytes)       Name                
-00                 8192              16383       4194304       security
-01                16384              24575       4194304       uboot_a
-02                24576              32767       4194304       uboot_b
-03                32768              36863       2097152       waveform
-04                36864              45055       4194304       trust_a
-05                45056              53247       4194304       trust_b
-06                53248              61439       4194304       misc
-07                61440              69631       4194304       dtbo_a
-08                69632              77823       4194304       dtbo_b
-09                77824              79871       1048576       vbmeta_a
-10                79872              81919       1048576       vbmeta_b
-11                81920             278527     100663296       boot_a
-12               278528             475135     100663296       boot_b
-13               475136            1261567     402653184       backup
-14              1261568            2047999     402653184       cache
-15              2048000            2080767      16777216       metadata
-16              2080768            2082815       1048576       baseparameter
-17              2082816           12568575    5368709120       super
-18             12568576           12601343      16777216       logo_a
-19             12601344           12634111      16777216       logo_b
-20             12634112          122142655   56068374528       userdata
+
+---
+
+## 二、工具与环境准备
+
+新建工作目录（例如 `D:\moaan_root`），准备以下工具：
+
+1. **Android Platform Tools**（含 `adb.exe`、`fastboot.exe`，并加入系统 `PATH`）
+2. **Python 3.10+**，并安装 `fdt` 依赖：
+   ```powershell
+   pip install fdt
+   ```
+3. **Windows 原生 `rkdeveloptool.exe`**（需同目录包含 `libusb-1.0.dll`、`msvcp140.dll`、`vcruntime140.dll`，可从 [cpebit/rkdeveloptool-bin](https://github.com/cpebit/rkdeveloptool-bin/tree/master/bin) 获取）
+4. **Zadig**（免安装驱动切换工具，[zadig-2.9.exe](https://github.com/pbatard/libwdi/releases)）
+5. **Magisk v27.0**：从官方 Release 下载 [Magisk-v27.0.apk](https://github.com/topjohnwu/Magisk/releases/tag/v27.0)
+6. **修补脚本**：
+   - 使用本仓库自带的 [`moaan_uboot_img.py`](./moaan_uboot_img.py) 进行 FIT U-Boot 解包与重封装；
+   - 在工作目录新建动态特征码修补脚本 `dynamic_patch_uboot.py`（不写死版本号，自动唯一匹配特征码）：
+
+```python
+#!/usr/bin/env python3
+"""Dynamic RK3566 U-Boot 32MB read-limit (0xCC) patcher for Moaan InkPalm Plus."""
+import hashlib, sys
+from pathlib import Path
+
+PATTERN = bytes.fromhex("9F4040F149010054F30302AA81198052")
+OLD_INSN = bytes.fromhex("49010054")  # b.ls
+NEW_INSN = bytes.fromhex("0A000014")  # b
+INSN_REL_OFFSET = 4
+
+def main() -> None:
+    if len(sys.argv) != 3:
+        print(f"Usage: {sys.argv[0]} <uboot.bin> <uboot_patched.bin>")
+        sys.exit(1)
+
+    data = Path(sys.argv[1]).read_bytes()
+    matches, start = [], 0
+    while (idx := data.find(PATTERN, start)) != -1:
+        matches.append(idx)
+        start = idx + 1
+
+    print(f"Size: {len(data)}, Orig SHA256: {hashlib.sha256(data).hexdigest().upper()}")
+    if len(matches) != 1:
+        print(f"ERROR: Expected 1 match, found {len(matches)}. Aborting.")
+        sys.exit(2)
+
+    off = matches[0] + INSN_REL_OFFSET
+    assert data[off:off+4] == OLD_INSN
+    patched = data[:off] + NEW_INSN + data[off+4:]
+    Path(sys.argv[2]).write_bytes(patched)
+    print(f"Patched at {hex(off)}, New SHA256: {hashlib.sha256(patched).hexdigest().upper()}")
+
+if __name__ == "__main__":
+    main()
 ```
- As you can see, we will be unable to correctly dump data beyond `dtb_a`, the last partition below the 32MB boundary, data beyond the 32M boundary is replaced with `0xCC` bytes. 
 
-## Prepatched images for rooting
-If you don't implicitly trust randos on the internet or want to know how this was done, see the Manual Approach section below, updated images for v08 and v09 can be found in the Archive and Google Drive links below. The provided rooted  `boot` image was created using `Magisk-v27.0.apk`.
+---
 
-Download the images from the release section, run the steps below by hand, or use `patch_and_root.sh` to execute the steps automatically.
+## 三、第一步：设备体检与安装 Magisk
 
- - Enter `loader` mode as described above
- - Read `boot_a` by running `rkdeveloptool read-partition uboot_a uboot_a.img`
- - Read `boot_b` by running`rkdeveloptool read-partition uboot_b uboot_b.img`
- - `md5sum uboot_a.img uboot_b.img` both should be `0f68e6e1f944bdafc62241c356dd4d04`, if not **STOP AND DO NOT CONTINUE**, you have a different `uboot` than mine and this will break your device, see the Manual Approach to create a patch that matches your device.
- - Write `boot_a` by running `rkdeveloptool write-partition uboot_a panic_uboot_patched.img
-` **Only do one partition at this time, as if something goes wrong we can boot the fallback b side!!**
-- Read `boot_a` by running `rkdeveloptool read-partition uboot_a uboot_a_test.img`
-- Run `md5sum panic_uboot_patched.img uboot_a_test.img` and ensure that the md5s match, should be (`4d523d84e2bdb07da72e00927960a394`), if not something has gone badly wrong 
-- Reboot the device by running `rkdeveloptool reboot`, or failing that holding the power button as described above
-- The device should reboot into Android, if so the patch was likely successful
-- Enter `loader` mode as described above
-- Consider pausing and backing up your entire device, 
-- Run `rkdeveloptool read-partition boot_a boot_a.img`
-- Run `rkdeveloptool read-partition boot_b boot_b.img`
- - `md5sum boot_a.img boot_b.img` both should be `ae4c07ebc10feccfdaa0fcde9b0a003c` if not **STOP AND DO NOT CONTINUE**, you have a different `boot` than mine and this will break your device, see the Manual Approach to create a `boot` that matches your device.
-- Run `rkdeveloptool write-partition boot_a panic_magisk_boot.img`
-- Run `rkdeveloptool read-partition boot_a boot_a_test.img`
-- Run `md5sum panic_magisk_boot.img boot_a_test.img` and ensure that the md5s match, if not something has gone badly wrong
-- Reboot the device by running `rkdeveloptool reboot`, or failing that holding the power button as described above
-- The device should reboot into Android, if so the root was likely successful. Install Magisk (if you haven't already) and start it, it should indicate that the device is rooted, but needs additional setup, let it complete this a device reboot will be required.
+1. 在墨案迷你阅 Plus 上开启 **开发者选项 -> USB 调试**，用数据线连接电脑，并在设备上点击「允许 USB 调试」。
+2. 在 PowerShell 中确认连接状态与当前活跃槽位：
+   ```powershell
+   adb devices
+   adb shell getprop ro.product.model
+   adb shell getprop ro.build.fingerprint
+   adb shell getprop ro.boot.slot_suffix
+   adb shell getprop ro.boot.flash.locked
+   ```
+   - 确认型号为 `inkPalmPlus`、`flash.locked` 为 `0`（未锁）。
+   - **记下 `ro.boot.slot_suffix` 的值**（通常为 `_a`，下文均以 **`_a` 槽**为例；若你的设备为 `_b` 槽，请将下文所有 `uboot_a`/`boot_a` 对应地址换成 `uboot_b`/`boot_b`）。
+3. 先把 `Magisk-v27.0.apk` 安装到设备上备用：
+   ```powershell
+   adb install -r Magisk-v27.0.apk
+   ```
 
-Assuming that all worked, you may wish to also replace the `uboot-b` partition.
+---
 
-## Manual Approach
- - Enter `loader` mode as described above
- - Read `boot_a` by running `rkdeveloptool read-partition uboot_a uboot_a.img`
- - Read `boot_b` by running`rkdeveloptool read-partition uboot_b uboot_b.img`
- - `md5sum uboot_a.img uboot_b.img` both should be the same (likely `0f68e6e1f944bdafc62241c356dd4d04`), if they aren't you'll need to do some additional sanity checking for the location and patch
- - Extract the `uboot.bin` using the python script, saving off a copy of the output
- - Patch the `uboot.bin`
- - Create a`uboot_patched.img` using the `moaan_uboot_img.py` script
- -- `moaan_uboot_img.py d uboot_a uboot.bin`
- -- Try the automatic (?) patcher `/moaan_uboot_patcher.py uboot.bin uboot_patched.bin` or do it yourself
- --`moaan_uboot_img.py p uboot_a uboot_patched.bin uboot_patched.img`
- - Write `boot_a` by running `rkdeveloptool write-partition uboot_a uboot_patched.img
-` **Only do one partition at this time, as if something goes wrong we can boot the fallback b side!!**
-- Read `boot_a` by running `rkdeveloptool read-partition uboot_a uboot_a_test.img`
-- Run `md5sum uboot_patched.img uboot_a_test.img` and ensure that the md5s match, should be (`4d523d84e2bdb07da72e00927960a394`), if not something has gone badly wrong 
-- Reboot the device by running `rkdeveloptool reboot`, or failing that holding the power button as described above
-- The device should reboot into Android, if so the patch was likely successful
-- Enter `loader` mode as described above
-- Run `rkdeveloptool read-partition boot_a boot_a.img`
-- Run `rkdeveloptool read-partition boot_b boot_b.img`
- - `md5sum boot_a.img boot_b.img` both should be the same (likely `ae4c07ebc10feccfdaa0fcde9b0a003c`), if that's not the md5 do some addition checking to make sure your backups aren't full of `0xCC`s (hexdump, etc).
- - Patch one of boot images using Magisk
-- Run `rkdeveloptool write-partition boot_a magisk_boot.img`
-- Run `rkdeveloptool read-partition boot_a boot_a_test.img`
-- Run `md5sum magisk_boot.img boot_a_test.img` and ensure that the md5s match, if not something has gone badly wrong
-- Reboot the device by running `rkdeveloptool reboot`, or failing that holding the power button as described above
-- The device should reboot into Android, if so the root was likely successful. Install Magisk (if you haven't already) and start it, it should indicate that the device is rooted, but needs additional setup, let it complete this a device reboot will be required.
+## 四、第二步：进入 Loader 模式并配置 WinUSB 驱动
 
-Assuming that all worked, you may wish to also replace the `uboot-b` partition.
- 
-### uboot patch details
-Based on the work detailed [here](https://github.com/DorianRudolph/pinenotes/blob/main/README.md#fix-uboot), we will do the same patch in a different location, this changes a `b.ls` (`49 01 00 54`) into a `b` (`0A 00 00 14`) for this device that's at offset `0x12B74` (this offset is the same in `V07`, `V08` and `V09`, so maybe it won't change; should update the patcher to continue if this is the offset?) in the `uboot.bin` extracted from the `boot_{a|b}` image using `moaan_uboot_img.py`. This patching is automated can be done automatically using `moaan_uboot_patcher.py`.
+1. 通过 ADB 重启进入 Rockchip Loader 模式：
+   ```powershell
+   adb reboot loader
+   ```
+   等待约 5~6 秒，屏幕保持静止属于正常现象（此时 ADB 会断开）。
+2. 为 `rkdeveloptool.exe` 配置 **WinUSB** 驱动（只需配置一次）：
+   - 右键以管理员身份运行 **`zadig-2.9.exe`**；
+   - 点击顶部菜单 **Options -> List All Devices**；
+   - 在下拉列表中选择 **`USB download gadget`**（确认下方 USB ID 为 **`2207` `350A`**）；
+   - 右侧目标驱动选择 **`WinUSB`**，点击 **Replace Driver**，等待提示成功。
+3. **关键细节（必看）**：
+   - Zadig 首次替换驱动瞬间会重置一次 USB，导致设备临时从 Loader 掉回 Maskrom（此时 `rkdeveloptool.exe ld` 显示 `Maskrom` 属正常现象）。
+   - 此时只需：**拔掉 USB 线 -> 长按电源键约 20 秒强制断电 -> 松开后再长按电源键正常开机进 Android -> 插回数据线 -> 再次执行 `adb reboot loader`**。
+   - 第二次进入 Loader 会直接命中刚装好的 WinUSB 驱动，验证命令：
+     ```powershell
+     .\rkdeveloptool.exe ld
+     .\rkdeveloptool.exe ppt
+     ```
+     看到 **`Loader`** 和完整的 GPT 分区表即彻底打通！
 
-Original:
- ```
- 04 18 40 B9  F3 0B 00 F9  81 00 01 8B  24 00 02 8B
-9F 40 40 F1 [49 01 00 54] F3 03 02 AA  81 19 80 52
-42 D8 77 D3  E0 03 03 AA  B3 96 02 94  E0 03 13 2A
+### 墨案迷你阅 Plus 实测 GPT 关键分区表
+| 分区名 | 起始 LBA (Hex) | 扇区数 (Hex) | 大小 |
+|---|---|---|---|
+| `uboot_a` | `0x00004000` | `0x00002000` | 4 MB |
+| `uboot_b` | `0x00006000` | `0x00002000` | 4 MB |
+| `boot_a` | `0x00014000` | `0x00030000` | 96 MB |
+| `boot_b` | `0x00044000` | `0x00030000` | 96 MB |
+
+---
+
+## 五、第三步：备份、动态修补并刷入 U-Boot
+
+1. **备份原厂 `uboot_a` 和 `uboot_b`**（妥善保存，切勿覆盖）：
+   ```powershell
+   .\rkdeveloptool.exe rl 0x4000 0x2000 uboot_a_orig.img
+   .\rkdeveloptool.exe rl 0x6000 0x2000 uboot_b_orig.img
+   ```
+   确认两个文件大小严格为 `4,194,304` 字节（4 MB）。
+
+2. **解包 -> 动态修补 -> 重封装 -> 反向校验**：
+   ```powershell
+   python moaan_uboot_img.py d uboot_a_orig.img uboot_a.bin
+   python dynamic_patch_uboot.py uboot_a.bin uboot_a_patched.bin
+   python moaan_uboot_img.py p uboot_a_orig.img uboot_a_patched.bin uboot_a_patched.img
+   # 反向解包校验封装后的 FIT DTB 哈希无误
+   python moaan_uboot_img.py d uboot_a_patched.img uboot_a_verify.bin
+   ```
+   确保四条命令全部正常退出且无报错。
+
+3. **仅刷入 `uboot_a` 并回读比对 MD5**（**绝不碰 `uboot_b`**）：
+   ```powershell
+   .\rkdeveloptool.exe wl 0x4000 uboot_a_patched.img
+   .\rkdeveloptool.exe rl 0x4000 0x2000 uboot_a_readback.img
+   Get-FileHash uboot_a_patched.img, uboot_a_readback.img -Algorithm MD5
+   ```
+   **强制检查**：两个文件的 MD5 必须**完全一致**！若不一致，立即刷回 `uboot_a_orig.img`，切勿重启。
+
+4. **重启验证开机**：
+   ```powershell
+   .\rkdeveloptool.exe rd
+   ```
+   等待设备顺利开机进入 Android 桌面，说明 32MB 读取锁已成功解除！
+
+---
+
+## 六、第四步：提取真实原厂 `boot` 分区
+
+1. 再次进入 Loader 模式：
+   ```powershell
+   adb reboot loader
+   ```
+2. 等待 5 秒，确认 `.\rkdeveloptool.exe ld` 显示 `Loader` 后，读取 `boot_a`（96 MB）：
+   ```powershell
+   .\rkdeveloptool.exe rl 0x14000 0x30000 boot_a_orig.img
+   ```
+3. **强制校验文件头（确认已突破 `0xCC` 锁）**：
+   ```powershell
+   python -c "from pathlib import Path; b=Path('boot_a_orig.img').read_bytes(); print('Size:', len(b), 'Magic:', b[:8], 'OK:', len(b)==100663296 and b[:8]==b'ANDROID!')"
+   ```
+   必须输出 **`Size: 100663296 Magic: b'ANDROID!' OK: True`**！
+4. 重启回 Android 系统：
+   ```powershell
+   .\rkdeveloptool.exe rd
+   ```
+
+---
+
+## 七、第五步：Magisk v27.0 修补并刷入 Root 内核
+
+1. 等开机连上 ADB 后，推送原厂 `boot_a_orig.img` 到设备：
+   ```powershell
+   adb push boot_a_orig.img /sdcard/Download/boot_a_orig.img
+   ```
+2. **在设备上操作**：
+   - 打开 **Magisk (v27.0)**；
+   - 点击 **安装 -> 选择并修补一个文件**；
+   - 在 `Download` 目录选中 **`boot_a_orig.img`** -> 点击 **开始**；
+   - 等待提示 **`All done!`**（会在 `Download` 目录生成 `magisk_patched-27000_xxxxx.img`）。
+3. 将修补后的镜像拉回电脑并校验：
+   ```powershell
+   $f = (adb shell "ls -t /sdcard/Download/magisk_patched-27000*.img | head -n 1").Trim()
+   adb pull "$f" magisk27_boot_a.img
+   python -c "from pathlib import Path; b=Path('magisk27_boot_a.img').read_bytes(); print('Size:', len(b), 'Magic:', b[:8], 'OK:', len(b)==100663296 and b[:8]==b'ANDROID!')"
+   ```
+4. **使用官方 `fastboot` 仅刷入 `boot_a`**（带分区名校验，最安全，不碰 `boot_b`）：
+   ```powershell
+   adb reboot fastboot
+   # 等待约 8 秒
+   fastboot devices -l
+   fastboot getvar current-slot   # 确认输出 current-slot: a
+   fastboot flash boot_a magisk27_boot_a.img
+   fastboot reboot
+   ```
+
+---
+
+## 八、第六步：验证 Root 权限
+
+1. 等待设备正常开机进入桌面，打开一次 **Magisk (v27.0)**（如果弹出「需要修复运行环境」，点确定让其自动完成配置并重启一次）。
+2. 在电脑 PowerShell 中执行（保持设备亮屏，在弹窗中点 **「允许」**）：
+   ```powershell
+   adb shell su -c "id; magisk -v"
+   ```
+3. 看到以下输出即宣告 Root 彻底成功：
+   ```text
+   uid=0(root) gid=0(root) groups=0(root) context=u:r:magisk:s0
+   27.0:MAGISK:R
+   ```
+
+---
+
+## 九、实用进阶调优（可选）
+
+### 1. 修复重启后微信读书显示比例（DPI/PPI）异常
+若重启后第一次打开微信读书字体/界面比例放大异常、重置设置后正常但重启又复现，原因通常是 `/data/system/package_app_dpi_config.xml` 中 `com.tencent.weread.eink` 被错写成了 `dpi="516"`（本机物理密度为 `276`）：
+```powershell
+adb shell su -c "cp -p /data/system/package_app_dpi_config.xml /data/system/package_app_dpi_config.xml.bak"
+adb shell su -c "cat /data/system/package_app_dpi_config.xml" | Out-File -Encoding utf8 dpi_orig.xml
+# 将 dpi="516" 改为 dpi="276" 后覆盖回 /data/system/package_app_dpi_config.xml 并重启即可根治
 ```
-Patched:
-```
-04 18 40 B9  F3 0B 00 F9  81 00 01 8B  24 00 02 8B
-9F 40 40 F1 [0A 00 00 14] F3 03 02 AA  81 19 80 52
-42 D8 77 D3  E0 03 03 AA  B3 96 02 94  E0 03 13 2A
-```
-If you want to confirm that the patch is correct, you can import the in Ghidra and compare the before and after results. The Ghidra processor type is `AARCH64 v8A 64 little default`, accept the defaults and allow it process the file. `Search -> Program Text`, `Selected Feilds` check only `Instruction Operands`, Search for `#0x10, LSL #12` filter for`cmp`s, alternatively do the same search but for `0xCC` and then filter for `mov`s; either way there should only be a handful of results to check. The decompiled source should look more or less as follows:
-```c
-ulong FUN_00012b58(long param_1,long param_2,ulong param_3,undefined8 param_4)
 
-{
-  if ((ulong)*(uint *)(param_1 + 0x18) + param_2 + param_3 < 0x10001) {
-    param_3 = FUN_00046db4(param_1 + 0x28);
-  }
-  else {
-    FUN_000b8654(param_4,0xcc,param_3 << 9);
-    param_3 = param_3 & 0xffffffff;
-  }
-  return param_3;
-}
-```
-You can then right click on the `b.ls` instruction and select `Patch Instruction` and change it to a `b`, then copy new opcode out. I suspect that this set of techniques will generalize to a bunch of different Rockchip `uboot`s as discussion on various [threads](https://xdaforums.com/t/tool-rkdumper-utility-for-backup-firmware-of-rockchips-devices.2915363/) show folks having this exact issue.
+### 2. 开启 USB 调试后电脑「此电脑」不显示盘符
+开启 USB 调试后设备以 `mtp,adb` 复合模式（`VID_2207&PID_0017`）连接，Windows 常未自动给 `MI_00 (MTP)` 绑定驱动：
+- 打开 **设备管理器 -> 其他设备 -> `MTP`** -> 右键 **更新驱动程序** -> **浏览我的电脑** -> **让我从可用驱动列表中选取** -> **便携设备** -> **标准 MTP 设备 -> MTP USB 设备** -> 下一步安装即可。
 
-# If things go wrong
-- Hopefully you made a backup, you should be able to restore the images you messed up
-- Backups and archives can be found at [archive.org](https://archive.org/details/moaan_inkpalm_plus) or [Google Drive](https://drive.google.com/drive/folders/15rm_Af2WNJBSymEbj58VLp_EypiOZpRT?usp=sharing).
+### 3. 开启 Zygisk + LSPosed（按需）
+- 在 Magisk v27.0 设置中打开 **Zygisk**，刷入经典稳定版 **`LSPosed-v1.9.2-7024-zygisk-release.zip`** 重启即可。
+- 若墨案状态栏不显示 LSPosed 通知入口，可直接提取模块内管理器独立安装：
+  ```powershell
+  adb shell su -c "cp /data/adb/modules/zygisk_lsposed/manager.apk /data/local/tmp/lsp.apk && chmod 644 /data/local/tmp/lsp.apk"
+  adb shell "pm install -r /data/local/tmp/lsp.apk && rm -f /data/local/tmp/lsp.apk"
+  ```
 
-# Updates
-Two OTA updates have been delivered (v08, v09) from the out of box version (v07) I got. The update zips can be found at the archive.org link above. These updates appear to be full system images (applied to the A/B side only) rather than incrementals. The can be unpacked using [this](https://github.com/ssut/payload-dumper-go). The results of this unpack are somewhat different to the dumps from `rkdevelop`, those dumps combine several of the images (`system`, `odm`, etc) into the  `super` partition. The device will recognize and attempt to flash `update.zip` files contained in the `/sdcard` folder, though when I attempted this approach instead of the OTA update the device bootlooped. This was recoverable using the button mash `loader` entry method above.
+---
 
-# Other
-- The Sogou keyboard is certainly spying on you, install and use litterally anything else.
+## 十、常见问题与回滚救砖手册
 
-# Box Copy
-To aid people in finding this information
-| Chinese  | English |
-|--|--|
-| 墨案迷你阅 Plus | InkPalm Plus |
-| 产品名称:电子书阅读器(平板电脑) | Product name: e-book reader (tablet) |
-| 产品型号:inkPalm Plus |  Product model: inkPalm Plus |
-| CMIIT ID: 2022AP4963 | CMIIT ID: 2022AP4963 |
-| 产品尺寸:158.9 x 78.6 x 6.9mm | Product size: 158.9 x 78.6 x 6.9mm |
-| 显 示:E Ink 5.84英寸276ppi | Display: E Ink 5.84 inches 276ppi |
-| 无线连接:WiFi 2.4G&5G,蓝牙5.0 | Wireless connection: WiFi 2.4G&5G, Bluetooth 5.0 |
-| 输 入:5V 1.5A | Input: 5V 1.5A |
-| 包装内含:主机、USB充电线、说明书 | Package includes: host, USB charging cable, manual |
-| 执行标准:GB17625.1-2022,GB 4943.1-2022 | Implementation standard: GB17625.1-2022, GB 4943.1-2022 |
-| GB/T 9254.1-2021 |  GB/T 9254.1-2021 |
-| 操作系统:Android 11 | Operating system: Android 11 |
-| 生产者:上海墨案智能科技有限公司 | Manufacturer: Shanghai Moan (Moaan) Intelligent Technology Co., Ltd. |
-| 地址:上海市闵行区紫星路588号2幢1197室 | Address: Room 1197, Building 2, No. 588 Zixing Road, Minhang District, Shanghai |
-| 服务电话:400-071-0880 | Service phone: 400-071-0880 |
-| 生产企业:惠州嘉尚电子科技有限公司 | Manufacturer: Huizhou Jiashang Electronic Technology Co., Ltd. |
-| 地址:惠州市小金口镇小铁区山子村(侨兴工业园)3#厂房 | Address: Factory 3#, Shanzi Village, Xiaotie District, Xiaojinkou Town, Huizhou City (Qiaoxing Industrial Park) |
-
+1. **退出 Loader / Maskrom 假死**：
+   - 拔掉 USB 线 -> **长按电源键约 20 秒**强制断电 -> 松开后再长按电源键正常开机。
+2. **取消 Root / 还原原厂内核**：
+   ```powershell
+   adb reboot fastboot
+   fastboot flash boot_a boot_a_orig.img
+   fastboot reboot
+   ```
+3. **刷入 Magisk 模块导致卡开机**：
+   - 若还能连接 ADB，禁用对应模块并重启：
+     ```powershell
+     adb shell su -c "touch /data/adb/modules/<模块ID>/disable"
+     adb reboot
+     ```
+   - 或直接进 Fastboot 刷回原厂 `boot_a_orig.img` 开机。
+4. **恢复 Windows 原厂 Rockusb 驱动（如需再次使用 RKDevTool GUI）**：
+   - 在设备管理器中找到 `USB download gadget`（WinUSB），右键 **卸载设备** 并勾选删除驱动，重新插拔即可恢复 Rockusb 驱动。
+5. **务必长期保留的 3 个原厂备份文件**：
+   - `uboot_a_orig.img`（4 MB）
+   - `uboot_b_orig.img`（4 MB）
+   - `boot_a_orig.img`（96 MB）
