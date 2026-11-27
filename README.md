@@ -35,6 +35,8 @@
 
 ## 二、工具与环境准备
 
+> 💡 **一站式下载**：本仓库 [Releases 页面](https://github.com/buglyz/MoaanInkPalmPlusRoot/releases/tag/v09-20241216-magisk27) 已打包好除 Magisk 外的全部 Windows 工具（`inkpalm-plus-win-root-tools.zip`）以及 V09 (2024-12-16) 原厂/修补镜像，可直接下载解压使用。
+
 新建工作目录（例如 `D:\moaan_root`），准备以下工具：
 
 1. **Android Platform Tools**（含 `adb.exe`、`fastboot.exe`，并加入系统 `PATH`）
@@ -42,49 +44,14 @@
    ```powershell
    pip install fdt
    ```
-3. **Windows 原生 `rkdeveloptool.exe`**（需同目录包含 `libusb-1.0.dll`、`msvcp140.dll`、`vcruntime140.dll`，可从 [cpebit/rkdeveloptool-bin](https://github.com/cpebit/rkdeveloptool-bin/tree/master/bin) 获取）
-4. **Zadig**（免安装驱动切换工具，[zadig-2.9.exe](https://github.com/pbatard/libwdi/releases)）
-5. **Magisk v27.0**：从官方 Release 下载 [Magisk-v27.0.apk](https://github.com/topjohnwu/Magisk/releases/tag/v27.0)
-6. **修补脚本**：
-   - 使用本仓库自带的 [`moaan_uboot_img.py`](./moaan_uboot_img.py) 进行 FIT U-Boot 解包与重封装；
-   - 在工作目录新建动态特征码修补脚本 `dynamic_patch_uboot.py`（不写死版本号，自动唯一匹配特征码）：
-
-```python
-#!/usr/bin/env python3
-"""Dynamic RK3566 U-Boot 32MB read-limit (0xCC) patcher for Moaan InkPalm Plus."""
-import hashlib, sys
-from pathlib import Path
-
-PATTERN = bytes.fromhex("9F4040F149010054F30302AA81198052")
-OLD_INSN = bytes.fromhex("49010054")  # b.ls
-NEW_INSN = bytes.fromhex("0A000014")  # b
-INSN_REL_OFFSET = 4
-
-def main() -> None:
-    if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} <uboot.bin> <uboot_patched.bin>")
-        sys.exit(1)
-
-    data = Path(sys.argv[1]).read_bytes()
-    matches, start = [], 0
-    while (idx := data.find(PATTERN, start)) != -1:
-        matches.append(idx)
-        start = idx + 1
-
-    print(f"Size: {len(data)}, Orig SHA256: {hashlib.sha256(data).hexdigest().upper()}")
-    if len(matches) != 1:
-        print(f"ERROR: Expected 1 match, found {len(matches)}. Aborting.")
-        sys.exit(2)
-
-    off = matches[0] + INSN_REL_OFFSET
-    assert data[off:off+4] == OLD_INSN
-    patched = data[:off] + NEW_INSN + data[off+4:]
-    Path(sys.argv[2]).write_bytes(patched)
-    print(f"Patched at {hex(off)}, New SHA256: {hashlib.sha256(patched).hexdigest().upper()}")
-
-if __name__ == "__main__":
-    main()
-```
+3. **Windows 工具包**（从本仓库 Release 下载 `inkpalm-plus-win-root-tools.zip` 解压即可）：
+   - `win_rktool/rkdeveloptool.exe`（Windows 原生 Rockchip 读写工具及配套 DLL）
+   - `zadig-2.9.exe`（WinUSB 驱动切换工具）
+   - `MiniLoaderAll.bin`（RK3566 官方 Maskrom 救砖 Loader，备用）
+4. **Magisk v27.0**：从官方 Release 下载 [Magisk-v27.0.apk](https://github.com/topjohnwu/Magisk/releases/tag/v27.0)
+5. **本仓库自带的修补脚本**（克隆本仓库或直接下载）：
+   - [`moaan_uboot_img.py`](./moaan_uboot_img.py)：FIT U-Boot 解包与重封装并更新 DTB 内嵌 SHA256；
+   - [`dynamic_patch_uboot.py`](./dynamic_patch_uboot.py)：动态特征码修补脚本（不写死固件版本，唯一匹配 `b.ls` -> `b` 指令）。
 
 ---
 
